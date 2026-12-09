@@ -1,0 +1,89 @@
+{
+  "description": "${test_id} - Pre-checks and snapshots, switches the global writer to the secondary cluster, observes 2 minutes, verifies, then switches back to ${cluster_identifier}.",
+  "tags": {
+    "Name": "${test_id} Aurora Global Database Switchover",
+    "TestId": "${test_id}",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-error-rate"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-p99-latency"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-replica-lag"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-verifier-mismatch"
+    }
+  ],
+  "targets": {},
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate (alarms OK 10 min, verifier 0 mismatches, topology), then snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"SecondaryClusterArn\": \"${global_secondary_cluster_arn}\"}",
+        "maxDuration": "PT8M"
+      }
+    },
+    "Switchover": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Managed switchover to the secondary cluster",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Switchover\", \"TestId\": \"${test_id}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"TargetClusterArn\": \"${global_secondary_cluster_arn}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "Observe": {
+      "actionId": "aws:fis:wait",
+      "description": "App on the new primary (stop conditions armed)",
+      "parameters": {
+        "duration": "PT2M"
+      },
+      "startAfter": [
+        "Switchover"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"ExpectGlobalWriterArn\": \"${global_secondary_cluster_arn}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "Observe"
+      ]
+    },
+    "Switchback": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Switch back to the original primary cluster",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Switchover\", \"TestId\": \"${test_id}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"TargetClusterArn\": \"arn:aws-us-gov:rds:${Region}:${AccountNumber}:cluster:${cluster_identifier}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PostCheck"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

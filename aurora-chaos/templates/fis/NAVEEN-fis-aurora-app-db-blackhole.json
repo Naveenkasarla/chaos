@@ -1,0 +1,67 @@
+{
+  "description": "${test_id} - Pre-checks, drops traffic from the app servers to the DB port for 3 minutes, then verifies the cluster and 0 verifier mismatches after the app reconnects.",
+  "tags": {
+    "Name": "${test_id} Aurora App-to-DB Blackhole",
+    "TestId": "${test_id}",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-error-rate"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-p99-latency"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-replica-lag"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-verifier-mismatch"
+    }
+  ],
+  "targets": {},
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate (alarms OK 10 min, verifier 0 mismatches, topology), then snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\"}",
+        "maxDuration": "PT8M"
+      }
+    },
+    "Blackhole": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "iptables DROP app servers -> DB subnets:port",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Blackhole\", \"TestId\": \"${test_id}\", \"AppHostTagKey\": \"${app_host_tag_key}\", \"AppHostTagValue\": \"${app_host_tag_value}\"}",
+        "maxDuration": "PT8M"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "Blackhole"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

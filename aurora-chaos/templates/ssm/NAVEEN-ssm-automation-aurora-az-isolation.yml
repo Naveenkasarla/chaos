@@ -1,0 +1,487 @@
+schemaVersion: '0.3'
+description: |
+  AUR04a / AUR04 - writer-AZ network isolation (used by the az-isolation and az-isolation-failover templates).
+
+  Mode=PreCheck: steady-state gate plus writer is in TargetAz and a top-tier reader exists outside it, then snapshot.
+  Mode=PostCheck: cluster + members available after isolation; ExpectFailover=failover also requires the failover event and outage limit (AUR04); verifier 0 mismatches.
+  Mode=Failback: fails back to PreferredWriterId if the writer moved.
+assumeRole: '{{ AutomationAssumeRole }}'
+parameters:
+  AutomationAssumeRole:
+    type: String
+    description: Existing pipeline SSM Automation role
+  ClusterIdentifier:
+    type: String
+    description: Aurora DB cluster identifier (not ARN)
+    allowedPattern: ^[a-zA-Z][a-zA-Z0-9-]{0,62}$
+  Mode:
+    type: String
+    description: Which part of the test to run
+    allowedValues:
+    - PreCheck
+    - PostCheck
+    - Failback
+  TestId:
+    type: String
+    description: Test id, used in logs and snapshot names
+    allowedPattern: ^[A-Za-z0-9-]{1,16}$
+  PreferredWriterId:
+    type: String
+    default: none
+    description: Instance that must be the writer before the test and that Failback restores
+  GateAlarmNames:
+    type: String
+    default: aur-steady-error-rate,aur-steady-p99-latency,aur-steady-replica-lag
+    description: Steady-state alarms that must be OK for SteadyStateMinutes
+  SteadyStateMinutes:
+    type: String
+    default: '10'
+    description: Minutes the gate alarms must have been OK and the verifier clean
+    allowedPattern: ^[0-9]{1,3}$
+  PrecheckWaitSeconds:
+    type: String
+    default: '120'
+    description: How long PreCheck re-checks before failing (max 540)
+    allowedPattern: ^[0-9]{1,3}$
+  VerifierNamespace:
+    type: String
+    default: AuroraChaos/Verifier
+    description: CloudWatch namespace of the data-verifier mismatch metric
+  VerifierMetricName:
+    type: String
+    default: VerifierMismatches
+    description: Verifier mismatch count metric
+  VerifierDimensionName:
+    type: String
+    default: none
+    description: Optional verifier metric dimension name
+  VerifierDimensionValue:
+    type: String
+    default: none
+    description: Optional verifier metric dimension value
+  CreateSnapshot:
+    type: String
+    default: 'true'
+    description: Take a cluster snapshot after PreCheck passes
+    allowedValues:
+    - 'true'
+    - 'false'
+  SnapshotPrefix:
+    type: String
+    default: aur-chaos
+    description: Snapshot id prefix
+    allowedPattern: ^[a-zA-Z][a-zA-Z0-9-]{0,30}[a-zA-Z0-9]$
+  RecoveryTimeoutSeconds:
+    type: String
+    default: '480'
+    description: Max wait for recovery in PostCheck (max 540)
+    allowedPattern: ^[0-9]{1,3}$
+  LookbackMinutes:
+    type: String
+    default: '15'
+    description: Window PostCheck searches for RDS events and metrics
+    allowedPattern: ^[0-9]{1,3}$
+  RequireCrossAzPromotionTarget:
+    type: String
+    default: 'true'
+    description: Require the top promotion-tier reader to be outside the writer AZ
+    allowedValues:
+    - 'true'
+    - 'false'
+  TargetAz:
+    type: String
+    default: none
+    description: AZ being isolated; PreCheck requires the writer to be in it
+  MaxWriteOutageSeconds:
+    type: String
+    default: '60'
+    description: 'Pass criterion: max outage measured from RDS events'
+    allowedPattern: ^[0-9]{1,4}$
+  ExpectWriterChange:
+    type: String
+    default: any
+    description: PostCheck expectation for the writer
+    allowedValues:
+    - changed
+    - unchanged
+    - any
+  ExpectFailover:
+    type: String
+    default: none
+    description: failover = PostCheck requires a completed failover event
+    allowedValues:
+    - failover
+    - none
+mainSteps:
+- name: RouteMode
+  action: aws:branch
+  inputs:
+    Choices:
+    - NextStep: RunCheck
+      Variable: '{{ Mode }}'
+      StringEquals: PreCheck
+    - NextStep: RunCheck
+      Variable: '{{ Mode }}'
+      StringEquals: PostCheck
+    - NextStep: RunCheck
+      Variable: '{{ Mode }}'
+      StringEquals: Failback
+- name: RunCheck
+  action: aws:executeScript
+  timeoutSeconds: 600
+  onFailure: Abort
+  nextStep: SnapshotChoice
+  inputs:
+    Runtime: python3.11
+    Handler: handler
+    InputPayload:
+      mode: '{{ Mode }}'
+      cluster: '{{ ClusterIdentifier }}'
+      testId: '{{ TestId }}'
+      preferredWriter: '{{ PreferredWriterId }}'
+      steadyStateMinutes: '{{ SteadyStateMinutes }}'
+      precheckWait: '{{ PrecheckWaitSeconds }}'
+      gateAlarms: '{{ GateAlarmNames }}'
+      verifierNamespace: '{{ VerifierNamespace }}'
+      verifierMetric: '{{ VerifierMetricName }}'
+      verifierDimName: '{{ VerifierDimensionName }}'
+      verifierDimValue: '{{ VerifierDimensionValue }}'
+      recoveryTimeout: '{{ RecoveryTimeoutSeconds }}'
+      lookbackMinutes: '{{ LookbackMinutes }}'
+      requirePromotionTarget: 'true'
+      requireCrossAz: '{{ RequireCrossAzPromotionTarget }}'
+      targetAz: '{{ TargetAz }}'
+      eventType: '{{ ExpectFailover }}'
+      maxOutage: '{{ MaxWriteOutageSeconds }}'
+      expectWriterChange: '{{ ExpectWriterChange }}'
+    Script: |
+      import datetime, time
+      import boto3
+
+      rds = boto3.client('rds')
+      cw = boto3.client('cloudwatch')
+
+
+      def unset(v):
+          return v is None or str(v).strip().lower() in ('', 'none', 'any')
+
+
+      def utcnow():
+          return datetime.datetime.now(datetime.timezone.utc)
+
+
+      def get_state(cluster):
+          c = rds.describe_db_clusters(DBClusterIdentifier=cluster)['DBClusters'][0]
+          insts = rds.describe_db_instances(Filters=[{'Name': 'db-cluster-id', 'Values': [cluster]}])['DBInstances']
+          return c, {i['DBInstanceIdentifier']: i for i in insts}
+
+
+      def writers_of(c):
+          return [m['DBInstanceIdentifier'] for m in c['DBClusterMembers'] if m['IsClusterWriter']]
+
+
+      def health_failures(c, insts, check_writer_count=True):
+          """Cluster available, exactly one writer, all members available."""
+          f = []
+          if c['Status'] != 'available':
+              f.append(f"cluster status is {c['Status']}, expected available")
+          w = writers_of(c)
+          if check_writer_count and len(w) != 1:
+              f.append(f'expected exactly 1 writer, found {w}')
+          for m in c['DBClusterMembers']:
+              i = insts.get(m['DBInstanceIdentifier'])
+              st = i['DBInstanceStatus'] if i else 'unknown'
+              if st != 'available':
+                  f.append(f"instance {m['DBInstanceIdentifier']} status {st}")
+          return f
+
+
+      def alarm_failures(names, minutes):
+          """Every gate alarm OK, and OK continuously for at least `minutes`."""
+          names = [n.strip() for n in str(names).split(',') if not unset(n)]
+          if not names:
+              return []
+          r = cw.describe_alarms(AlarmNames=names, AlarmTypes=['MetricAlarm', 'CompositeAlarm'])
+          alarms = r.get('MetricAlarms', []) + r.get('CompositeAlarms', [])
+          missing = set(names) - {a['AlarmName'] for a in alarms}
+          if missing:
+              raise Exception(f'CONFIG: gate alarms not found: {sorted(missing)}')
+          f, now = [], utcnow()
+          for a in alarms:
+              since = a.get('StateTransitionedTimestamp') or a['StateUpdatedTimestamp']
+              if a['StateValue'] != 'OK':
+                  f.append(f"alarm {a['AlarmName']} is {a['StateValue']}")
+              elif now - since < datetime.timedelta(minutes=minutes):
+                  f.append(f"alarm {a['AlarmName']} OK for only {int((now - since).total_seconds())}s (< {minutes} min)")
+          return f
+
+
+      def verifier(e, minutes):
+          """Return (datapoints, mismatches) of the verifier metric over the last `minutes`."""
+          if unset(e.get('verifierNamespace')):
+              raise Exception('CONFIG: verifier namespace is not set; the steady-state gate needs the verifier')
+          dims = [] if unset(e.get('verifierDimName')) else [{'Name': e['verifierDimName'], 'Value': e['verifierDimValue']}]
+          now = utcnow()
+          pts = cw.get_metric_statistics(Namespace=e['verifierNamespace'], MetricName=e['verifierMetric'], Dimensions=dims,
+                                         StartTime=now - datetime.timedelta(minutes=minutes), EndTime=now,
+                                         Period=60, Statistics=['Sum'])['Datapoints']
+          return len(pts), sum(p['Sum'] for p in pts)
+
+
+      def scenario_prechecks(e, c, insts, writer, writer_az):
+          g = lambda k: e.get(k, 'none')
+          f = []
+          readers = [m for m in c['DBClusterMembers'] if not m['IsClusterWriter']]
+          if g('requirePromotionTarget') == 'true':
+              if not readers:
+                  f.append('no reader instance available to promote')
+              else:
+                  best = min(m['PromotionTier'] for m in readers)
+                  top = [m['DBInstanceIdentifier'] for m in readers if m['PromotionTier'] == best]
+                  cross = [r for r in top if insts.get(r, {}).get('AvailabilityZone') != writer_az]
+                  print(f'writer={writer} AZ={writer_az}; top promotion tier={best} readers={top} cross-AZ={cross}')
+                  if g('requireCrossAz') == 'true' and not cross:
+                      f.append(f'no top-tier (tier {best}) reader outside writer AZ {writer_az}')
+          if not unset(g('targetInstance')):
+              t = g('targetInstance')
+              role = 'writer' if t == writer else ('reader' if t in [m['DBInstanceIdentifier'] for m in readers] else None)
+              if role is None:
+                  f.append(f'{t} is not a member of the cluster')
+              elif not unset(g('targetRole')) and role != g('targetRole'):
+                  f.append(f"{t} is the {role}, test expects it to be the {g('targetRole')}")
+          if not unset(g('targetAz')) and writer_az != g('targetAz'):
+              f.append(f"writer {writer} is in {writer_az}, test isolates {g('targetAz')}")
+          if not unset(g('proxyName')):
+              p = rds.describe_db_proxies(DBProxyName=g('proxyName'))['DBProxies'][0]
+              if p['Status'] != 'available':
+                  f.append(f"proxy {g('proxyName')} status {p['Status']}")
+              for t in rds.describe_db_proxy_targets(DBProxyName=g('proxyName'))['Targets']:
+                  st = t.get('TargetHealth', {}).get('State', 'UNKNOWN')
+                  if t.get('Type') == 'RDS_INSTANCE' and st != 'AVAILABLE':
+                      f.append(f"proxy target {t.get('RdsResourceId')} {st}")
+          if not unset(g('secretId')):
+              s = boto3.client('secretsmanager').describe_secret(SecretId=g('secretId'))
+              if not s.get('RotationEnabled') or not s.get('RotationLambdaARN'):
+                  raise Exception('CONFIG: rotation is not configured on the application secret')
+              if any('AWSPENDING' in v for v in s.get('VersionIdsToStages', {}).values()):
+                  f.append('secret has an AWSPENDING version; a previous rotation is unfinished')
+          if not unset(g('globalClusterId')):
+              gc = rds.describe_global_clusters(GlobalClusterIdentifier=g('globalClusterId'))['GlobalClusters'][0]
+              members = {m['DBClusterArn']: m for m in gc['GlobalClusterMembers']}
+              if gc['Status'] != 'available':
+                  f.append(f"global cluster status {gc['Status']}")
+              if g('secondaryArn') not in members:
+                  f.append(f"{g('secondaryArn')} is not a member of {g('globalClusterId')}")
+              if not members.get(c['DBClusterArn'], {}).get('IsWriter'):
+                  f.append(f"{c['DBClusterIdentifier']} is not the global writer (run the switchback first)")
+          return f
+
+
+      def pre_check(e):
+          tid, minutes = e['testId'], int(e['steadyStateMinutes'])
+          deadline = time.time() + min(int(e.get('precheckWait', '300')), 540)
+          while True:
+              c, insts = get_state(e['cluster'])
+              fails = health_failures(c, insts, e.get('checkWriterCount', 'true') == 'true')
+              w = writers_of(c)
+              writer = w[0] if w else None
+              writer_az = insts.get(writer, {}).get('AvailabilityZone')
+              if not unset(e.get('preferredWriter')) and writer != e['preferredWriter']:
+                  fails.append(f"writer is {writer}, expected {e['preferredWriter']} (fail back first)")
+              fails += scenario_prechecks(e, c, insts, writer, writer_az)
+              fails += alarm_failures(e.get('gateAlarms', 'none'), minutes)
+              n, bad = verifier(e, minutes)
+              if bad > 0:
+                  raise Exception(f'{tid} PreCheck ABORT: verifier reported {bad} mismatches in the last {minutes} min')
+              if n == 0:
+                  fails.append(f'verifier has no datapoints in the last {minutes} min')
+              if not fails:
+                  break
+              if time.time() > deadline:
+                  raise Exception(f'{tid} PreCheck FAILED: ' + '; '.join(fails))
+              print('not steady yet: ' + '; '.join(fails))
+              time.sleep(30)
+          print(f'{tid} PreCheck PASSED: writer={writer} ({writer_az}), steady for {minutes} min, verifier 0 mismatches over {n} datapoints')
+          return {'result': 'PASSED', 'writer': writer}
+
+
+      EVENT_RULES = {
+          'failover': dict(source='cluster', stype='db-cluster', cats=['failover'], start=('started',), done=('completed failover',)),
+          'reboot': dict(source='target', stype='db-instance', cats=None, start=('shutdown', 'reboot'), done=('restarted',)),
+      }
+
+
+      def get_events(rule, e, since):
+          kw = dict(SourceIdentifier=e['cluster'] if rule['source'] == 'cluster' else e['targetInstance'],
+                    SourceType=rule['stype'], StartTime=since)
+          if rule['cats']:
+              kw['EventCategories'] = rule['cats']
+          evs = rds.describe_events(**kw)['Events']
+          low = lambda x: x['Message'].lower()
+          started = [x for x in evs if any(k in low(x) for k in rule['start'])]
+          done = [x for x in evs if any(k in low(x) for k in rule['done'])]
+          return evs, started, done
+
+
+      def post_check(e):
+          g = lambda k: e.get(k, 'none')
+          tid = e['testId']
+          timeout = min(int(g('recoveryTimeout') if not unset(g('recoveryTimeout')) else 480), 540)
+          lookback = int(e['lookbackMinutes'])
+          since = utcnow() - datetime.timedelta(minutes=lookback)
+          rule = EVENT_RULES.get(g('eventType'))
+          t0 = time.time()
+          evs, started, done = [], [], []
+          while True:
+              c, insts = get_state(e['cluster'])
+              unhealthy = health_failures(c, insts, g('checkWriterCount') != 'false')
+              if rule:
+                  evs, started, done = get_events(rule, e, since)
+              if not unhealthy and (not rule or done):
+                  break
+              if time.time() - t0 > timeout:
+                  break
+              time.sleep(5)
+          for x in sorted(evs, key=lambda x: x['Date']):
+              print(f"{x['Date']} {x['Message']}")
+          fails = [f'not healthy within {timeout}s: {u}' for u in unhealthy]
+          outage = 'n/a'
+          if rule and not done:
+              fails.append(f"no '{rule['done'][0]}' event in the last {lookback} min")
+          if rule and done:
+              end = max(x['Date'] for x in done)
+              prior = [x['Date'] for x in started if x['Date'] <= end]
+              if prior:
+                  outage = round((end - max(prior)).total_seconds(), 1)
+                  print(f"outage (RDS events) = {outage}s, limit = {g('maxOutage')}s")
+                  if not unset(g('maxOutage')) and outage > float(g('maxOutage')):
+                      fails.append(f"outage {outage}s exceeds {g('maxOutage')}s")
+              else:
+                  print('WARNING: no start event found, outage duration not verified')
+          w = writers_of(c)
+          new_writer = w[0] if w else None
+          before = g('preferredWriter')
+          expect = g('expectWriterChange')
+          if expect == 'changed' and new_writer == before:
+              fails.append(f'writer is still {before}, expected a new writer')
+          if expect == 'unchanged' and not unset(before) and new_writer != before:
+              fails.append(f'writer moved from {before} to {new_writer}, expected no change')
+          if not unset(g('maxReplicaLagMs')):
+              now = utcnow()
+              pts = cw.get_metric_statistics(Namespace='AWS/RDS', MetricName='AuroraReplicaLagMaximum',
+                                             Dimensions=[{'Name': 'DBClusterIdentifier', 'Value': e['cluster']}],
+                                             StartTime=since, EndTime=now, Period=60, Statistics=['Maximum'])['Datapoints']
+              if not pts:
+                  fails.append('no AuroraReplicaLagMaximum datapoints in the lookback window')
+              else:
+                  peak = max(p['Maximum'] for p in pts)
+                  print(f"peak AuroraReplicaLagMaximum = {peak} ms, limit = {g('maxReplicaLagMs')} ms")
+                  if peak > float(g('maxReplicaLagMs')):
+                      fails.append(f"replica lag {peak} ms exceeds {g('maxReplicaLagMs')} ms")
+          if not unset(g('expectGlobalWriterArn')):
+              gc = rds.describe_global_clusters(GlobalClusterIdentifier=g('globalClusterId'))['GlobalClusters'][0]
+              gw = [m['DBClusterArn'] for m in gc['GlobalClusterMembers'] if m['IsWriter']]
+              if gc['Status'] != 'available' or gw != [g('expectGlobalWriterArn')]:
+                  fails.append(f"global cluster {gc['Status']} writer {gw}, expected {g('expectGlobalWriterArn')}")
+          n, bad = verifier(e, lookback)
+          if bad > 0:
+              fails.append(f'verifier reported {bad} mismatches in the last {lookback} min')
+          elif n == 0:
+              fails.append(f'verifier has no datapoints in the last {lookback} min')
+          print(f'new writer = {new_writer}; recovery wait = {round(time.time() - t0)}s')
+          if fails:
+              raise Exception(f'{tid} PostCheck FAILED: ' + '; '.join(fails))
+          print(f'{tid} PostCheck PASSED')
+          return {'result': 'PASSED', 'writer': str(new_writer), 'outageSeconds': str(outage)}
+
+
+      def failback(e):
+          """Make PreferredWriterId the writer again; no-op when it already is."""
+          cluster, pref = e['cluster'], e['preferredWriter']
+          deadline = time.time() + 540
+          while True:
+              c, insts = get_state(cluster)
+              if not health_failures(c, insts):
+                  break
+              if time.time() > deadline:
+                  raise Exception('Failback: cluster not healthy enough to fail back')
+              time.sleep(10)
+          if writers_of(c) == [pref]:
+              print(f'Failback: {pref} is already the writer, nothing to do')
+              return {'result': 'NOOP', 'writer': pref}
+          print(f'Failback: failing over {cluster} to {pref} (writer is {writers_of(c)})')
+          rds.failover_db_cluster(DBClusterIdentifier=cluster, TargetDBInstanceIdentifier=pref)
+          time.sleep(20)
+          while time.time() < deadline:
+              c, insts = get_state(cluster)
+              if not health_failures(c, insts) and writers_of(c) == [pref]:
+                  print('Failback complete')
+                  return {'result': 'PASSED', 'writer': pref}
+              time.sleep(10)
+          raise Exception('Failback did not complete in time')
+
+
+      def handler(events, context):
+          mode = events['mode']
+          if mode == 'PreCheck':
+              return pre_check(events)
+          if mode == 'PostCheck':
+              return post_check(events)
+          if mode == 'Failback':
+              return failback(events)
+          raise Exception(f'unknown mode {mode}')
+  outputs:
+  - Name: Result
+    Selector: $.Payload.result
+    Type: String
+  - Name: Writer
+    Selector: $.Payload.writer
+    Type: String
+- name: SnapshotChoice
+  action: aws:branch
+  inputs:
+    Choices:
+    - And:
+      - Variable: '{{ Mode }}'
+        StringEquals: PreCheck
+      - Variable: '{{ CreateSnapshot }}'
+        StringEquals: 'true'
+      NextStep: CreateSnapshot
+    Default: Done
+- name: CreateSnapshot
+  action: aws:executeAwsApi
+  onFailure: Abort
+  inputs:
+    Service: rds
+    Api: CreateDBClusterSnapshot
+    DBClusterIdentifier: '{{ ClusterIdentifier }}'
+    DBClusterSnapshotIdentifier: '{{ SnapshotPrefix }}-{{ TestId }}-{{ automation:EXECUTION_ID }}'
+    Tags:
+    - Key: ChaosSuite
+      Value: aurora-postgresql
+    - Key: TestId
+      Value: '{{ TestId }}'
+  outputs:
+  - Name: SnapshotId
+    Selector: $.DBClusterSnapshot.DBClusterSnapshotIdentifier
+    Type: String
+- name: WaitSnapshot
+  action: aws:waitForAwsResourceProperty
+  timeoutSeconds: 3600
+  onFailure: Abort
+  inputs:
+    Service: rds
+    Api: DescribeDBClusterSnapshots
+    DBClusterSnapshotIdentifier: '{{ CreateSnapshot.SnapshotId }}'
+    PropertySelector: $.DBClusterSnapshots[0].Status
+    DesiredValues:
+    - available
+  isEnd: true
+- name: Done
+  action: aws:sleep
+  inputs:
+    Duration: PT1S
+  isEnd: true
+outputs:
+- RunCheck.Result
+- RunCheck.Writer

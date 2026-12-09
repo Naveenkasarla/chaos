@@ -1,0 +1,109 @@
+{
+  "description": "${test_id} - Pre-checks, watches DNS on the app servers, forces an Aurora writer failover, verifies recovery, outage and data, then fails back to the preferred writer.",
+  "tags": {
+    "Name": "${test_id} Aurora Writer Failover",
+    "TestId": "${test_id}",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-error-rate"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-p99-latency"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-replica-lag"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-verifier-mismatch"
+    }
+  ],
+  "targets": {
+    "AuroraCluster": {
+      "resourceType": "aws:rds:cluster",
+      "resourceArns": [
+        "arn:aws-us-gov:rds:${Region}:${AccountNumber}:cluster:${cluster_identifier}"
+      ],
+      "selectionMode": "ALL"
+    }
+  },
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate (alarms OK 10 min, verifier 0 mismatches, topology), then snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"RdsProxyName\": \"${rds_proxy_name}\"}",
+        "maxDuration": "PT8M"
+      }
+    },
+    "ObserveDns": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Resolve the cluster (and proxy) endpoints every second on the app servers",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"ObserveDns\", \"TestId\": \"${test_id}\", \"AppHostTagKey\": \"${app_host_tag_key}\", \"AppHostTagValue\": \"${app_host_tag_value}\", \"RdsProxyName\": \"${rds_proxy_name}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "DnsBaseline": {
+      "actionId": "aws:fis:wait",
+      "description": "DNS baseline before the failover",
+      "parameters": {
+        "duration": "PT1M"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "FailoverAuroraWriter": {
+      "actionId": "aws:rds:failover-db-cluster",
+      "description": "Force failover: demote the writer, promote a reader",
+      "parameters": {},
+      "targets": {
+        "Clusters": "AuroraCluster"
+      },
+      "startAfter": [
+        "DnsBaseline"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "FailoverAuroraWriter"
+      ]
+    },
+    "Failback": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Fail back to the preferred writer (no-op if it did not move)",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Failback\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PostCheck",
+        "ObserveDns"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

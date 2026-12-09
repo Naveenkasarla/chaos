@@ -1,0 +1,88 @@
+{
+  "description": "${test_id} - Pre-checks, reboots ${target_instance_id} in place (no failover), verifies it returns within the outage limit with the writer unchanged, then fails back if needed.",
+  "tags": {
+    "Name": "${test_id} Aurora Instance Reboot",
+    "TestId": "${test_id}",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-error-rate"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-p99-latency"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-replica-lag"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-verifier-mismatch"
+    }
+  ],
+  "targets": {
+    "TargetInstance": {
+      "resourceType": "aws:rds:db",
+      "resourceArns": [
+        "arn:aws-us-gov:rds:${Region}:${AccountNumber}:db:${target_instance_id}"
+      ],
+      "selectionMode": "ALL"
+    }
+  },
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate (alarms OK 10 min, verifier 0 mismatches, topology), then snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"TargetInstanceId\": \"${target_instance_id}\"}",
+        "maxDuration": "PT8M"
+      }
+    },
+    "RebootInstance": {
+      "actionId": "aws:rds:reboot-db-instances",
+      "description": "Reboot the target instance",
+      "parameters": {
+        "forceFailover": "false"
+      },
+      "targets": {
+        "DBInstances": "TargetInstance"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"TargetInstanceId\": \"${target_instance_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "RebootInstance"
+      ]
+    },
+    "Failback": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Fail back to the preferred writer (no-op if it did not move)",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Failback\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PostCheck"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

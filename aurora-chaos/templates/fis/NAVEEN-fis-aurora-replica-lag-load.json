@@ -1,0 +1,67 @@
+{
+  "description": "${test_id} - Pre-checks, runs 7 minutes of pgbench write load, then verifies peak replica lag, cluster health and 0 verifier mismatches.",
+  "tags": {
+    "Name": "${test_id} Aurora Replica Lag Under Load",
+    "TestId": "${test_id}",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-error-rate"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-p99-latency"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-replica-lag"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-verifier-mismatch"
+    }
+  ],
+  "targets": {},
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate (alarms OK 10 min, verifier 0 mismatches, topology), then snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\"}",
+        "maxDuration": "PT8M"
+      }
+    },
+    "PgbenchLoad": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "pgbench write load from the load-generator host",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PgbenchLoad\", \"TestId\": \"${test_id}\", \"LoadgenTagKey\": \"${loadgen_tag_key}\", \"LoadgenTagValue\": \"${loadgen_tag_value}\", \"LoadSecretId\": \"${load_secret_id}\"}",
+        "maxDuration": "PT12M"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PgbenchLoad"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

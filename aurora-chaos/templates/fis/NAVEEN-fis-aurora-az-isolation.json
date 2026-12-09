@@ -1,0 +1,97 @@
+{
+  "description": "${test_id} - Pre-checks that the writer is in ${target_az}, isolates the DB subnets in that AZ for 3 minutes without forcing a failover, records what Aurora does, verifies recovery, then fails back.",
+  "tags": {
+    "Name": "${test_id} Aurora Writer AZ Isolation (observe only)",
+    "TestId": "${test_id}",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-error-rate"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-p99-latency"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-replica-lag"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:aur-abort-verifier-mismatch"
+    }
+  ],
+  "targets": {
+    "WriterAzSubnets": {
+      "resourceType": "aws:ec2:subnet",
+      "resourceTags": {
+        "${db_subnet_tag_key}": "${db_subnet_tag_value}"
+      },
+      "filters": [
+        {
+          "path": "AvailabilityZone",
+          "values": [
+            "${target_az}"
+          ]
+        }
+      ],
+      "selectionMode": "ALL"
+    }
+  },
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate (alarms OK 10 min, verifier 0 mismatches, topology), then snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"TargetAz\": \"${target_az}\"}",
+        "maxDuration": "PT8M"
+      }
+    },
+    "IsolateWriterAz": {
+      "actionId": "aws:network:disrupt-connectivity",
+      "description": "Isolate the DB subnets in the writer AZ (all traffic)",
+      "parameters": {
+        "duration": "PT3M",
+        "scope": "all"
+      },
+      "targets": {
+        "Subnets": "WriterAzSubnets"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "IsolateWriterAz"
+      ]
+    },
+    "Failback": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Fail back to the preferred writer (no-op if it did not move)",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Failback\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\"}",
+        "maxDuration": "PT10M"
+      },
+      "startAfter": [
+        "PostCheck"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

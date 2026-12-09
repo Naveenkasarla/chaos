@@ -1,0 +1,18 @@
+# AUR12 - Writer failover with a long client DNS TTL
+# Pass: documents how long long-TTL clients hit the old writer, app recovers, verifier 0 mismatches
+# Run:  poetry run python -m chaos_testing.common.cli aurora/aur12-long-dns-ttl-failover execute
+experiment:
+  fis_document: "NAVEEN-fis-aurora-writer-failover"
+  ssm_document: "NAVEEN-ssm-automation-aurora-writer-failover"
+parameters:
+  environment: "${config.environment_name}"
+  Region: "${config.region}"
+  AccountNumber: "${config.account_id}"
+  FISRole: "${config.fis_iam_role_arn}"
+  automation_role_arn: "${config.ssm_automation_role_arn}"
+  test_id: "AUR12"
+  cluster_identifier: "${env.CHAOS_AURORA_CLUSTER_ID:-aurora-cluster}"             # DB cluster identifier, not ARN
+  preferred_writer_id: "${env.CHAOS_AURORA_WRITER_ID:-aurora-cluster-instance-1}"  # instance that should be the writer
+  app_host_tag_key: "${env.CHAOS_APP_HOST_TAG_KEY:-Role}"                          # EC2 tag on the app servers (SSM-managed)
+  app_host_tag_value: "${env.CHAOS_APP_HOST_TAG_VALUE:-app}"
+  rds_proxy_name: "none"                                                           # set only for AUR09

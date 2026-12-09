@@ -1,0 +1,16 @@
+# AUR10 - Global Database switchover + switchback (only if one exists)
+# Pass: secondary becomes global writer with no data loss, switchback succeeds, verifier 0 mismatches
+# Run:  poetry run python -m chaos_testing.common.cli aurora/aur10-global-switchover execute
+experiment:
+  fis_document: "NAVEEN-fis-aurora-global-switchover"
+  ssm_document: "NAVEEN-ssm-automation-aurora-global-switchover"
+parameters:
+  environment: "${config.environment_name}"
+  Region: "${config.region}"
+  AccountNumber: "${config.account_id}"
+  FISRole: "${config.fis_iam_role_arn}"
+  automation_role_arn: "${config.ssm_automation_role_arn}"
+  test_id: "AUR10"
+  cluster_identifier: "${env.CHAOS_AURORA_CLUSTER_ID:-aurora-cluster}"  # DB cluster identifier, not ARN
+  global_cluster_id: "${env.CHAOS_GLOBAL_CLUSTER_ID:-aurora-global}"
+  global_secondary_cluster_arn: "${env.CHAOS_GLOBAL_SECONDARY_ARN:-arn:aws-us-gov:rds:us-gov-west-1:000000000000:cluster:aurora-cluster-west}"
