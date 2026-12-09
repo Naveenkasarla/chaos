@@ -1,0 +1,51 @@
+# AUR11 - Connection exhaustion with CPU pressure
+# Pass: Operators can still connect via reserved slots; app recovers after load stops; verifier 0 mismatches.
+# Shares: Own FIS template + SSM document.
+# Run: poetry run python -m chaos_testing.common.cli aurora/aur11-connection-exhaustion <render|provision|execute|validate>
+# Budget: execute waits up to 900 s for the experiment, so durations below are sized to finish inside that.
+experiment:
+  fis_document: "NAVEEN-fis-aurora-connection-exhaustion"
+  ssm_document: "NAVEEN-ssm-automation-aurora-connection-exhaustion"
+parameters:
+  # --- pipeline / environment (resolved by the pipeline) ---
+  environment: "${config.environment_name}"
+  Region: "${config.region}"
+  AccountNumber: "${config.account_id}"
+  FISRole: "${config.fis_iam_role_arn}"
+  automation_role_arn: "${config.ssm_automation_role_arn}"   # role SSM Automation assumes
+  test_id: "AUR11"
+  # --- target ---
+  cluster_identifier: "${env.CHAOS_AURORA_CLUSTER_ID:-aurora-cluster}"   # DB cluster identifier, not ARN
+  preferred_writer_id: "${env.CHAOS_AURORA_WRITER_ID:-aurora-cluster-instance-1}"   # must be the writer before the run; Failback restores it
+  # --- stop conditions (abort-level alarms, evaluation window > 60 s failover outage) ---
+  stop_alarm_error_rate: "${env.CHAOS_STOP_ALARM_ERROR_RATE:-aur-abort-error-rate}"
+  stop_alarm_p99_latency: "${env.CHAOS_STOP_ALARM_P99_LATENCY:-aur-abort-p99-latency}"
+  stop_alarm_replica_lag: "${env.CHAOS_STOP_ALARM_REPLICA_LAG:-aur-abort-replica-lag}"
+  stop_alarm_verifier_mismatch: "${env.CHAOS_STOP_ALARM_VERIFIER:-aur-abort-verifier-mismatch}"
+  # --- pre-check / steady-state gate ---
+  gate_alarm_names: "${env.CHAOS_GATE_ALARMS:-aur-steady-error-rate,aur-steady-p99-latency,aur-steady-replica-lag}"   # baseline alarms, OK for steady_state_minutes
+  steady_state_minutes: "${env.CHAOS_STEADY_STATE_MINUTES:-10}"
+  precheck_wait_seconds: "${env.CHAOS_PRECHECK_WAIT:-120}"   # max 540
+  verifier_namespace: "${env.CHAOS_VERIFIER_NAMESPACE:-AuroraChaos/Verifier}"
+  verifier_metric_name: "${env.CHAOS_VERIFIER_METRIC:-VerifierMismatches}"
+  verifier_dimension_name: "${env.CHAOS_VERIFIER_DIM_NAME:-none}"
+  verifier_dimension_value: "${env.CHAOS_VERIFIER_DIM_VALUE:-none}"
+  snapshot_prefix: "aur-chaos"
+  precheck_maxduration: "${env.CHAOS_PRECHECK_MAX_DURATION:-PT8M}"   # includes the snapshot
+  # --- scenario ---
+  create_snapshot: "true"   # always snapshot before AUR11 (overrides the value above)
+  loadgen_tag_key: "${env.CHAOS_LOADGEN_TAG_KEY:-Role}"
+  loadgen_tag_value: "${env.CHAOS_LOADGEN_TAG_VALUE:-chaos-loadgen}"
+  db_endpoint: "${env.CHAOS_AURORA_CLUSTER_ENDPOINT:-aurora-cluster.cluster-xxxx.us-gov-east-1.rds.amazonaws.com}"   # cluster (writer) endpoint
+  db_port: "${env.CHAOS_DB_PORT:-5432}"
+  load_db_name: "${env.CHAOS_LOAD_DB_NAME:-chaos_bench}"
+  load_db_user: "${env.CHAOS_LOAD_DB_USER:-chaos_load}"   # must NOT be rds_superuser
+  load_secret_id: "${env.CHAOS_LOAD_SECRET_ID:-chaos/aurora/load-user}"
+  exhaust_target_connections: "${env.CHAOS_EXHAUST_TARGET_CONNECTIONS:-500}"   # set from max_connections minus headroom
+  exhaust_cpu_clients: "${env.CHAOS_EXHAUST_CPU_CLIENTS:-16}"
+  load_seconds: "${env.CHAOS_LOAD_SECONDS:-360}"
+  load_maxduration: "${env.CHAOS_LOAD_MAX_DURATION:-PT10M}"
+  # --- post-check ---
+  recovery_timeout_seconds: "${env.CHAOS_RECOVERY_TIMEOUT:-480}"   # max 540 (executeScript 600s cap)
+  lookback_minutes: "${env.CHAOS_LOOKBACK_MIN:-20}"   # window to search RDS events / metrics
+  postcheck_maxduration: "${env.CHAOS_POSTCHECK_MAX_DURATION:-PT10M}"

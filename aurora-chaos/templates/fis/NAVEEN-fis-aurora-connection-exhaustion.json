@@ -1,0 +1,68 @@
+{
+  "description": "${test_id} - Validates prerequisites and takes a snapshot, holds ${exhaust_target_connections} connections plus CPU pressure for ${load_seconds}s, then verifies recovery and 0 verifier mismatches.",
+  "tags": {
+    "Name": "${test_id} Aurora Connection Exhaustion",
+    "TestId": "${test_id}",
+    "ChaosSuite": "aurora-postgresql",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_error_rate}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_p99_latency}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_replica_lag}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_verifier_mismatch}"
+    }
+  ],
+  "targets": {},
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate: cluster/topology checks, gate alarms OK and verifier 0 mismatches for steady_state_minutes, then cluster snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"GateAlarmNames\": \"${gate_alarm_names}\", \"SteadyStateMinutes\": \"${steady_state_minutes}\", \"PrecheckWaitSeconds\": \"${precheck_wait_seconds}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"CreateSnapshot\": \"${create_snapshot}\", \"SnapshotPrefix\": \"${snapshot_prefix}\"}",
+        "maxDuration": "${precheck_maxduration}"
+      }
+    },
+    "ConnectionExhaustion": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Hold connections and burn CPU as a non-superuser",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"ConnectionExhaustion\", \"TestId\": \"${test_id}\", \"LoadgenTagKey\": \"${loadgen_tag_key}\", \"LoadgenTagValue\": \"${loadgen_tag_value}\", \"Region\": \"${Region}\", \"DbEndpoint\": \"${db_endpoint}\", \"DbPort\": \"${db_port}\", \"DbName\": \"${load_db_name}\", \"DbUser\": \"${load_db_user}\", \"LoadSecretId\": \"${load_secret_id}\", \"TargetConnections\": \"${exhaust_target_connections}\", \"CpuClients\": \"${exhaust_cpu_clients}\", \"LoadSeconds\": \"${load_seconds}\"}",
+        "maxDuration": "${load_maxduration}"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches, report writer",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"RecoveryTimeoutSeconds\": \"${recovery_timeout_seconds}\", \"LookbackMinutes\": \"${lookback_minutes}\"}",
+        "maxDuration": "${postcheck_maxduration}"
+      },
+      "startAfter": [
+        "ConnectionExhaustion"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

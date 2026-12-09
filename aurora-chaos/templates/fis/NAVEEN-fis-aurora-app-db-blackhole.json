@@ -1,0 +1,68 @@
+{
+  "description": "${test_id} - Validates prerequisites, drops tcp traffic from the app hosts to the DB port for ${blackhole_seconds}s, then verifies the cluster is untouched and the app recovered with 0 verifier mismatches.",
+  "tags": {
+    "Name": "${test_id} Aurora App-to-DB Blackhole",
+    "TestId": "${test_id}",
+    "ChaosSuite": "aurora-postgresql",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_error_rate}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_p99_latency}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_replica_lag}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_verifier_mismatch}"
+    }
+  ],
+  "targets": {},
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate: cluster/topology checks, gate alarms OK and verifier 0 mismatches for steady_state_minutes, then cluster snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"GateAlarmNames\": \"${gate_alarm_names}\", \"SteadyStateMinutes\": \"${steady_state_minutes}\", \"PrecheckWaitSeconds\": \"${precheck_wait_seconds}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"CreateSnapshot\": \"${create_snapshot}\", \"SnapshotPrefix\": \"${snapshot_prefix}\"}",
+        "maxDuration": "${precheck_maxduration}"
+      }
+    },
+    "Blackhole": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "iptables DROP tcp egress app hosts -> DB subnets:db_port",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Blackhole\", \"TestId\": \"${test_id}\", \"AppHostTagKey\": \"${app_host_tag_key}\", \"AppHostTagValue\": \"${app_host_tag_value}\", \"DbPort\": \"${db_port}\", \"DbSubnetCidr\": \"${db_subnet_cidr}\", \"BlackholeSeconds\": \"${blackhole_seconds}\"}",
+        "maxDuration": "${blackhole_maxduration}"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Wait for recovery, verify pass criteria and verifier 0 mismatches, report writer",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"RecoveryTimeoutSeconds\": \"${recovery_timeout_seconds}\", \"LookbackMinutes\": \"${lookback_minutes}\"}",
+        "maxDuration": "${postcheck_maxduration}"
+      },
+      "startAfter": [
+        "Blackhole"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

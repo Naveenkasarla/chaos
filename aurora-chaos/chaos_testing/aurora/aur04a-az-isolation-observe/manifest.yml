@@ -1,0 +1,48 @@
+# AUR04a - Writer-AZ network isolation, observe only (design check for AUR04)
+# Pass: Records whether Aurora fails over on its own; cluster healthy after isolation ends; verifier 0 mismatches.
+# Shares: Same SSM document as AUR04; separate FIS template because AUR04 adds the native failover action.
+# Run: poetry run python -m chaos_testing.common.cli aurora/aur04a-az-isolation-observe <render|provision|execute|validate>
+# Budget: execute waits up to 900 s for the experiment, so durations below are sized to finish inside that.
+experiment:
+  fis_document: "NAVEEN-fis-aurora-az-isolation"
+  ssm_document: "NAVEEN-ssm-automation-aurora-az-isolation"
+parameters:
+  # --- pipeline / environment (resolved by the pipeline) ---
+  environment: "${config.environment_name}"
+  Region: "${config.region}"
+  AccountNumber: "${config.account_id}"
+  FISRole: "${config.fis_iam_role_arn}"
+  automation_role_arn: "${config.ssm_automation_role_arn}"   # role SSM Automation assumes
+  test_id: "AUR04a"
+  # --- target ---
+  cluster_identifier: "${env.CHAOS_AURORA_CLUSTER_ID:-aurora-cluster}"   # DB cluster identifier, not ARN
+  preferred_writer_id: "${env.CHAOS_AURORA_WRITER_ID:-aurora-cluster-instance-1}"   # must be the writer before the run; Failback restores it
+  # --- stop conditions (abort-level alarms, evaluation window > 60 s failover outage) ---
+  stop_alarm_error_rate: "${env.CHAOS_STOP_ALARM_ERROR_RATE:-aur-abort-error-rate}"
+  stop_alarm_p99_latency: "${env.CHAOS_STOP_ALARM_P99_LATENCY:-aur-abort-p99-latency}"
+  stop_alarm_replica_lag: "${env.CHAOS_STOP_ALARM_REPLICA_LAG:-aur-abort-replica-lag}"
+  stop_alarm_verifier_mismatch: "${env.CHAOS_STOP_ALARM_VERIFIER:-aur-abort-verifier-mismatch}"
+  # --- pre-check / steady-state gate ---
+  gate_alarm_names: "${env.CHAOS_GATE_ALARMS:-aur-steady-error-rate,aur-steady-p99-latency,aur-steady-replica-lag}"   # baseline alarms, OK for steady_state_minutes
+  steady_state_minutes: "${env.CHAOS_STEADY_STATE_MINUTES:-10}"
+  precheck_wait_seconds: "${env.CHAOS_PRECHECK_WAIT:-120}"   # max 540
+  verifier_namespace: "${env.CHAOS_VERIFIER_NAMESPACE:-AuroraChaos/Verifier}"
+  verifier_metric_name: "${env.CHAOS_VERIFIER_METRIC:-VerifierMismatches}"
+  verifier_dimension_name: "${env.CHAOS_VERIFIER_DIM_NAME:-none}"
+  verifier_dimension_value: "${env.CHAOS_VERIFIER_DIM_VALUE:-none}"
+  create_snapshot: "${env.CHAOS_CREATE_SNAPSHOT:-true}"
+  snapshot_prefix: "aur-chaos"
+  precheck_maxduration: "${env.CHAOS_PRECHECK_MAX_DURATION:-PT8M}"   # includes the snapshot
+  # --- scenario ---
+  target_az: "${env.CHAOS_TARGET_AZ:-us-gov-east-1a}"   # AZ the writer is in
+  db_subnet_tag_key: "${env.CHAOS_DB_SUBNET_TAG_KEY:-Tier}"   # tag that selects the DB subnets
+  db_subnet_tag_value: "${env.CHAOS_DB_SUBNET_TAG_VALUE:-database}"
+  az_disrupt_duration: "${env.CHAOS_AZ_DISRUPT_DURATION:-PT3M}"
+  require_cross_az_promotion_target: "true"
+  expect_writer_change: "any"
+  max_write_outage_seconds: "${env.CHAOS_MAX_WRITE_OUTAGE:-60}"
+  # --- post-check ---
+  recovery_timeout_seconds: "${env.CHAOS_RECOVERY_TIMEOUT:-480}"   # max 540 (executeScript 600s cap)
+  lookback_minutes: "${env.CHAOS_LOOKBACK_MIN:-20}"   # window to search RDS events / metrics
+  postcheck_maxduration: "${env.CHAOS_POSTCHECK_MAX_DURATION:-PT10M}"
+  failback_maxduration: "${env.CHAOS_FAILBACK_MAX_DURATION:-PT10M}"

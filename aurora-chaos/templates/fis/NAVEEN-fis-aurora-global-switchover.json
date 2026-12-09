@@ -1,0 +1,90 @@
+{
+  "description": "${test_id} - Validates the global database and takes a snapshot, switches the writer to the secondary region, observes for ${observe_duration}, verifies, then switches back to ${cluster_identifier}.",
+  "tags": {
+    "Name": "${test_id} Aurora Global Database Switchover",
+    "TestId": "${test_id}",
+    "ChaosSuite": "aurora-postgresql",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_error_rate}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_p99_latency}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_replica_lag}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_verifier_mismatch}"
+    }
+  ],
+  "targets": {},
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate: cluster/topology checks, gate alarms OK and verifier 0 mismatches for steady_state_minutes, then cluster snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"GateAlarmNames\": \"${gate_alarm_names}\", \"SteadyStateMinutes\": \"${steady_state_minutes}\", \"PrecheckWaitSeconds\": \"${precheck_wait_seconds}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"CreateSnapshot\": \"${create_snapshot}\", \"SnapshotPrefix\": \"${snapshot_prefix}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"SecondaryClusterArn\": \"${global_secondary_cluster_arn}\"}",
+        "maxDuration": "${precheck_maxduration}"
+      }
+    },
+    "Switchover": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Managed switchover to the secondary cluster",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Switchover\", \"TestId\": \"${test_id}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"TargetClusterArn\": \"${global_secondary_cluster_arn}\"}",
+        "maxDuration": "${switchover_maxduration}"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "Observe": {
+      "actionId": "aws:fis:wait",
+      "description": "Observe the app on the new primary with stop conditions armed",
+      "parameters": {
+        "duration": "${observe_duration}"
+      },
+      "startAfter": [
+        "Switchover"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Verify the secondary is the global writer, members available, verifier 0 mismatches",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"RecoveryTimeoutSeconds\": \"${recovery_timeout_seconds}\", \"LookbackMinutes\": \"${lookback_minutes}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"ExpectGlobalWriterArn\": \"${global_secondary_cluster_arn}\"}",
+        "maxDuration": "${postcheck_maxduration}"
+      },
+      "startAfter": [
+        "Observe"
+      ]
+    },
+    "Switchback": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Switch back to the original primary cluster",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Switchover\", \"TestId\": \"${test_id}\", \"GlobalClusterId\": \"${global_cluster_id}\", \"TargetClusterArn\": \"arn:aws-us-gov:rds:${Region}:${AccountNumber}:cluster:${cluster_identifier}\"}",
+        "maxDuration": "${switchover_maxduration}"
+      },
+      "startAfter": [
+        "PostCheck"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}

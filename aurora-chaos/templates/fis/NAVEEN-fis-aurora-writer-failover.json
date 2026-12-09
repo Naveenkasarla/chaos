@@ -1,0 +1,110 @@
+{
+  "description": "${test_id} - Validates prerequisites, observes DNS on the app hosts, forces a failover of the Aurora cluster (writer demoted, reader promoted), waits for the cluster to return to available, verifies outage and data, reports the new writer and fails back.",
+  "tags": {
+    "Name": "${test_id} Aurora Writer Failover",
+    "TestId": "${test_id}",
+    "ChaosSuite": "aurora-postgresql",
+    "Environment": "${environment}"
+  },
+  "stopConditions": [
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_error_rate}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_p99_latency}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_replica_lag}"
+    },
+    {
+      "source": "aws:cloudwatch:alarm",
+      "value": "arn:aws-us-gov:cloudwatch:${Region}:${AccountNumber}:alarm:${stop_alarm_verifier_mismatch}"
+    }
+  ],
+  "targets": {
+    "AuroraCluster": {
+      "resourceType": "aws:rds:cluster",
+      "resourceArns": [
+        "arn:aws-us-gov:rds:${Region}:${AccountNumber}:cluster:${cluster_identifier}"
+      ],
+      "selectionMode": "ALL"
+    }
+  },
+  "actions": {
+    "PreCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Steady-state gate: cluster/topology checks, gate alarms OK and verifier 0 mismatches for steady_state_minutes, then cluster snapshot",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PreCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"GateAlarmNames\": \"${gate_alarm_names}\", \"SteadyStateMinutes\": \"${steady_state_minutes}\", \"PrecheckWaitSeconds\": \"${precheck_wait_seconds}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"CreateSnapshot\": \"${create_snapshot}\", \"SnapshotPrefix\": \"${snapshot_prefix}\", \"RequireCrossAzPromotionTarget\": \"${require_cross_az_promotion_target}\", \"RdsProxyName\": \"${rds_proxy_name}\"}",
+        "maxDuration": "${precheck_maxduration}"
+      }
+    },
+    "ObserveDns": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Resolve the endpoints every second on the app hosts across the failover",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"ObserveDns\", \"TestId\": \"${test_id}\", \"AppHostTagKey\": \"${app_host_tag_key}\", \"AppHostTagValue\": \"${app_host_tag_value}\", \"DnsEndpoints\": \"${dns_observe_endpoints}\", \"DnsObserveSeconds\": \"${dns_observe_seconds}\"}",
+        "maxDuration": "${dns_observe_maxduration}"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "DnsBaseline": {
+      "actionId": "aws:fis:wait",
+      "description": "Record DNS baseline before the failover",
+      "parameters": {
+        "duration": "${dns_baseline_duration}"
+      },
+      "startAfter": [
+        "PreCheck"
+      ]
+    },
+    "FailoverAuroraWriter": {
+      "actionId": "aws:rds:failover-db-cluster",
+      "description": "Force failover: demote current writer, promote reader",
+      "parameters": {},
+      "targets": {
+        "Clusters": "AuroraCluster"
+      },
+      "startAfter": [
+        "DnsBaseline"
+      ]
+    },
+    "PostCheck": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Confirm failover event, wait for cluster and all members to return to available, verify outage within limit, report new writer",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"PostCheck\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\", \"VerifierNamespace\": \"${verifier_namespace}\", \"VerifierMetricName\": \"${verifier_metric_name}\", \"VerifierDimensionName\": \"${verifier_dimension_name}\", \"VerifierDimensionValue\": \"${verifier_dimension_value}\", \"RecoveryTimeoutSeconds\": \"${recovery_timeout_seconds}\", \"LookbackMinutes\": \"${lookback_minutes}\", \"MaxWriteOutageSeconds\": \"${max_write_outage_seconds}\"}",
+        "maxDuration": "${postcheck_maxduration}"
+      },
+      "startAfter": [
+        "FailoverAuroraWriter"
+      ]
+    },
+    "Failback": {
+      "actionId": "aws:ssm:start-automation-execution",
+      "description": "Fail back to preferred_writer_id (no-op if the writer did not move)",
+      "parameters": {
+        "documentArn": "arn:aws-us-gov:ssm:${Region}:${AccountNumber}:document/${ssm_document_name}",
+        "documentParameters": "{\"AutomationAssumeRole\": \"${automation_role_arn}\", \"ClusterIdentifier\": \"${cluster_identifier}\", \"Mode\": \"Failback\", \"TestId\": \"${test_id}\", \"PreferredWriterId\": \"${preferred_writer_id}\"}",
+        "maxDuration": "${failback_maxduration}"
+      },
+      "startAfter": [
+        "PostCheck",
+        "ObserveDns"
+      ]
+    }
+  },
+  "roleArn": "${FISRole}",
+  "experimentOptions": {
+    "accountTargeting": "single-account",
+    "emptyTargetResolutionMode": "fail"
+  }
+}
